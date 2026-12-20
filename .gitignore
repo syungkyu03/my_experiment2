@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+results/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+README.md
+.env
+ref/outputs/
