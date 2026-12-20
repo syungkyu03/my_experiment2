@@ -11,6 +11,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from spectral import matrices, spectral, direction, normalize
+from progress import Progress
 
 
 def auc(y, x):
@@ -47,10 +48,12 @@ def summarize(frame, scores, output, bootstrap, seed):
         aa = auc(y,a)
         # Stratified image bootstrap; same resamples for every statistic.
         boot = []
-        for _ in range(bootstrap):
+        progress = Progress(f'Bootstrap {name}', bootstrap, 'repeats')
+        for repeat in range(bootstrap):
             r = real[rng.integers(len(real),size=len(real))]
             f = fake[rng.integers(len(fake),size=len(fake))]
             boot.append(auc(np.r_[np.zeros(len(r),bool),np.ones(len(f),bool)],np.concatenate([r,f])))
+            progress.update(repeat+1)
         ci = np.quantile(boot,[.025,.975],axis=0) if boot else np.full((2,a.shape[1]),np.nan)
         pooled = np.sqrt(((len(real)-1)*real.var(0,ddof=1)+(len(fake)-1)*fake.var(0,ddof=1))/(len(a)-2))
         effect = np.divide(fake.mean(0)-real.mean(0),pooled,out=np.zeros_like(pooled),where=pooled>0)
@@ -96,6 +99,9 @@ def main():
         if key not in results:
             results[key]=np.empty((len(frame),*a.shape[1:]),dtype=np.float32)
         results[key][idx]=a
+    print(f'[Analysis] {args.split}: {len(frame):,} images', flush=True)
+    progress = Progress('Spectral analysis', len(frame), 'images')
+    processed = 0
     for path in sorted((args.output/'features').glob('*.npz')):
         with np.load(path) as z:
             idx = positions[z['indices']]
@@ -123,6 +129,8 @@ def main():
                 stats,lag=direction(g)
                 for k,val in stats.items(): put('direction/'+k,val,idx)
                 for k,val in lag.items(): put('lag/'+k,val,idx)
+        processed += len(idx)
+        progress.update(processed)
     if not seen.all(): raise ValueError('Missing cached images')
     updates.flush()
     scalar={}
@@ -132,9 +140,16 @@ def main():
             scalar[k+'_mean']=a.mean(1)
     scores=pd.DataFrame(scalar)
     pd.concat([frame,scores],axis=1).to_csv(out/'per_image.csv',index=False)
+    print('[Summary] Computing statistics and bootstrap intervals...', flush=True)
     summarize(frame,scores,out,args.bootstrap,args.seed)
+    print('[Matrices] Saving arrays...', flush=True)
     np.savez(out/'matrices.npz',**results)
-    for group, sub in [('all',frame),*frame.groupby('generator')]:
+    plot_groups = [('all',frame), *frame.groupby('generator')]
+    matrix_count = sum(a.ndim > 1 for a in results.values()) + 2
+    plot_progress = Progress('Figures and matrix statistics', len(plot_groups)*matrix_count, 'matrices')
+    plotted = 0
+    for group, sub in plot_groups:
+        print(f'[Figures] {group}', flush=True)
         folder=figures/group
         folder.mkdir(exist_ok=True)
         ids=sub.index.to_numpy()
@@ -160,15 +175,21 @@ def main():
                     plot(folder/(filename+'.png'),{'mean':{'real':rm,'fake':fm},'difference':{'fake-real':fm-rm},'AUROC':{'AUROC':av}},name)
                     if name.endswith('/singular'):
                         plot(folder/(filename+'_log.png'),{'log spectrum':{'real':np.log10(rm.clip(1e-12)),'fake':np.log10(fm.clip(1e-12))}},name)
+                plotted += 1
+                plot_progress.update(plotted)
         pd.DataFrame(table,columns=['metric','row','column','real_mean','fake_mean','auroc','cohen_d']).to_csv(folder/'matrix_statistics.csv',index=False)
     # Shuffle each group with cyclic shifts of one random permutation: distinct
     # source images in each row, exact preservation of every layer marginal.
     rng=np.random.default_rng(args.seed)
     records=[]
-    for (generator,label),sub in frame.groupby(['generator','label']):
+    shuffle_groups = [(key, sub) for key, sub in frame.groupby(['generator','label']) if len(sub)>=23 and args.shuffle]
+    shuffle_progress = Progress('Shuffle overall', len(shuffle_groups)*args.shuffle, 'repeats')
+    shuffled = 0
+    for (generator,label),sub in shuffle_groups:
         ids=sub.index.to_numpy()
         if len(ids)<23 or not args.shuffle: continue
         group=updates[ids]
+        group_progress = Progress(f'Shuffle {generator}/{label}', args.shuffle, 'repeats')
         for repeat in range(args.shuffle):
             perm=rng.permutation(len(ids))
             shifts=rng.choice(len(ids),23,replace=False)
@@ -185,6 +206,9 @@ def main():
             for k,v in aggregates.items():
                 for i,val in enumerate(np.atleast_1d(v/len(ids))):
                     records.append((generator,label,repeat,k,i+1,float(val)))
+            shuffled += 1
+            group_progress.update(repeat+1)
+            shuffle_progress.update(shuffled)
         print('Shuffle complete',generator,label,flush=True)
     pd.DataFrame(records,columns=['generator','label','repeat','metric','position','mean']).to_csv(out/'shuffle_summary.csv',index=False)
     print('Analysis complete:',out,flush=True)

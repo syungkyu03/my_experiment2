@@ -3,7 +3,6 @@ import argparse
 import csv
 import json
 import random
-import time
 from pathlib import Path
 from collections import defaultdict
 import numpy as np
@@ -11,6 +10,7 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Subset
 from backbone import Backbone, DINO_BACKBONES
+from progress import Progress
 from dataset import Images, select_images
 
 
@@ -37,6 +37,7 @@ def main():
         with manifest.open(newline='', encoding='utf-8') as f:
             rows = list(csv.DictReader(f))
     else:
+        print('[Manifest] Scanning GenImage...', flush=True)
         rows = select_images(args.data_root, args.samples, args.seed)
         if args.samples is None and len(rows) != 100000:
             raise ValueError(f'Expected 100000 images, found {len(rows)}')
@@ -48,9 +49,11 @@ def main():
             rng.shuffle(ids)
             for j, i in enumerate(ids):
                 rows[i]['split'] = 'exploration' if j < round(.4 * len(ids)) else 'validation'
-        for row in rows:
+        metadata_progress = Progress('Metadata', len(rows), 'images')
+        for index, row in enumerate(rows, 1):
             with Image.open(row['path']) as im:
                 row.update(format=im.format, width=im.width, height=im.height)
+            metadata_progress.update(index)
         (out / 'config.json').write_text(json.dumps(config, indent=2))
         tmp = manifest.with_suffix('.tmp')
         with tmp.open('w', newline='', encoding='utf-8') as f:
@@ -59,6 +62,7 @@ def main():
             writer.writerows(rows)
         tmp.replace(manifest)
     pending = []
+    cache_progress = Progress('Cache check', len(rows), 'images')
     for start in range(0, len(rows), args.batch_size):
         ids = np.arange(start, min(start + args.batch_size, len(rows)))
         path = out / 'features' / f'{start:06d}.npz'
@@ -70,6 +74,7 @@ def main():
                     raise ValueError(f'Invalid cache: {path}')
         else:
             pending.extend(ids.tolist())
+        cache_progress.update(start + len(ids))
     if not pending:
         print('All features verified', flush=True)
         return
@@ -78,10 +83,13 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parent / '.env')
+    print('[Model] Loading DINOv3 ViT-L on cuda:0...', flush=True)
     model = Backbone('cuda:0', backbone='vit-l')
+    print('[Model] Ready', flush=True)
     loader = DataLoader(Subset(Images(rows, 512, resample=Image.Resampling.BILINEAR), pending),
                         batch_size=args.batch_size, num_workers=args.workers, pin_memory=True)
-    start_time = time.monotonic()
+    completed = len(rows) - len(pending)
+    progress = Progress('CLS extraction', len(rows), 'images', initial=completed)
     for step, (ids, images, _) in enumerate(loader):
         normalized = (images.to('cuda:0', non_blocking=True) - model.mean) / model.std
         _, final, cls = model.forward_with_block_cls(normalized)
@@ -93,8 +101,8 @@ def main():
         with tmp.open('wb') as f:
             np.savez(f, indices=ids.numpy(), cls=cls, final=final)
         tmp.replace(path)
-        if step % 100 == 0 or step == len(loader)-1:
-            print(f'{step+1}/{len(loader)} batches, {(step+1)*args.batch_size/(time.monotonic()-start_time):.2f} images/s', flush=True)
+        completed += len(ids)
+        progress.update(completed)
 
 
 if __name__ == '__main__':
