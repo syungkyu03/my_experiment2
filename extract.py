@@ -61,6 +61,7 @@ def main():
             writer.writeheader()
             writer.writerows(rows)
         tmp.replace(manifest)
+    print(f"[Manifest] {len(rows):,} images", flush=True)
     pending = []
     cache_progress = Progress('Cache check', len(rows), 'images')
     for start in range(0, len(rows), args.batch_size):
@@ -94,7 +95,7 @@ def main():
         normalized = (images.to('cuda:0', non_blocking=True) - model.mean) / model.std
         _, final, cls = model.forward_with_block_cls(normalized)
         cls, final = cls.cpu().numpy(), final.cpu().numpy()
-        if cls.shape != (len(ids),24,1024) or not np.isfinite(cls).all() or not np.isfinite(final).all():
+        if cls.shape != (len(ids),24,1024) or final.shape != (len(ids),1024) or not np.isfinite(cls).all() or not np.isfinite(final).all():
             raise ValueError('Invalid CLS output')
         path = out / 'features' / f'{int(ids[0]):06d}.npz'
         tmp = path.with_suffix('.partial')

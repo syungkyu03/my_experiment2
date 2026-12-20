@@ -1,12 +1,11 @@
 """Analyze either frozen split; all scores retain Fake=1 direction."""
 import argparse
-import csv
+import json
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
 from scipy.stats import rankdata
-from sklearn.metrics import roc_auc_score
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -15,9 +14,18 @@ from progress import Progress
 
 
 def auc(y, x):
-    ranks = rankdata(x, axis=0)
-    n = y.sum()
-    return (ranks[y].sum(axis=0)-n*(n+1)/2)/(n*(len(y)-n))
+    n = int(y.sum())
+    if n == 0 or n == len(y):
+        raise ValueError('AUROC requires both labels')
+    shape = x.shape[1:]
+    flat = x.reshape(len(y), -1)
+    result = np.empty(flat.shape[1])
+    # Bound scipy rank workspace for large block-by-rank arrays.
+    for start in range(0, flat.shape[1], 16):
+        end = min(start+16, flat.shape[1])
+        ranks = rankdata(flat[:, start:end], axis=0)
+        result[start:end] = (ranks[y].sum(axis=0)-n*(n+1)/2)/(n*(len(y)-n))
+    return result.reshape(shape)
 
 
 def plot(path, arrays, title, heat=False):
@@ -86,16 +94,29 @@ def main():
     frame = manifest.iloc[selected].reset_index(drop=True)
     out = args.output/args.split
     out.mkdir(exist_ok=True)
-    figures = out/'figures'
+    completion = out/'complete.json'
+    run_config = dict(split=args.split, bootstrap=args.bootstrap, shuffle=args.shuffle, seed=args.seed,
+                      images=len(frame), schema=3)
+    required = ['per_image.csv','summary.csv','generator_auroc.csv','macro_auroc.csv',
+                'pearson.csv','spearman.csv','shuffle_summary.csv']
+    if args.shuffle and all(len(sub)>=23 for _,sub in frame.groupby(['generator','label'])):
+        required += ['shuffle_comparison.csv','shuffle_differences.csv']
+    if (completion.exists() and json.loads(completion.read_text()) == run_config
+            and all((out/name).is_file() for name in required)):
+        print(f'[Analysis] Already complete: {out}', flush=True)
+        return
+    completion.unlink(missing_ok=True)
+    figures = out/'figures' 
     figures.mkdir(exist_ok=True)
-    # Memory-map normalized updates for later shuffling.
-    updates = np.lib.format.open_memmap(out/'updates.npy',mode='w+',dtype='float32',shape=(len(frame),23,1024))
     positions = np.full(len(manifest),-1)
     positions[selected]=np.arange(len(frame))
     results = {}
     seen = np.zeros(len(frame),bool)
+    feature_shards = []
     def put(key, value, idx):
         a = value.detach().cpu().numpy()
+        if not np.isfinite(a).all():
+            raise ValueError(f'Nonfinite metric {key} at manifest row {selected[idx[0]]}')
         if key not in results:
             results[key]=np.empty((len(frame),*a.shape[1:]),dtype=np.float32)
         results[key][idx]=a
@@ -104,16 +125,16 @@ def main():
     processed = 0
     for path in sorted((args.output/'features').glob('*.npz')):
         with np.load(path) as z:
-            idx = positions[z['indices']]
+            shard_indices=z['indices']
+            idx = positions[shard_indices]
             mask = idx>=0
             idx=idx[mask]
             if not len(idx): continue
+            feature_shards.append((path, shard_indices))
             if seen[idx].any(): raise ValueError('Duplicate cache indices')
             c=torch.from_numpy(z['cls'][mask]).to(args.device)
             seen[idx]=True
         d=c.diff(dim=1)
-        u=normalize(d)
-        updates[idx]=u.cpu().numpy()
         put('baseline/cls_norm',c.norm(dim=-1),idx)
         put('baseline/delta_norm',d.norm(dim=-1),idx)
         put('baseline/path_length',d.norm(dim=-1).sum(-1),idx)
@@ -132,7 +153,6 @@ def main():
         processed += len(idx)
         progress.update(processed)
     if not seen.all(): raise ValueError('Missing cached images')
-    updates.flush()
     scalar={}
     for k,a in results.items():
         if a.ndim==1: scalar[k]=a
@@ -142,8 +162,6 @@ def main():
     pd.concat([frame,scores],axis=1).to_csv(out/'per_image.csv',index=False)
     print('[Summary] Computing statistics and bootstrap intervals...', flush=True)
     summarize(frame,scores,out,args.bootstrap,args.seed)
-    print('[Matrices] Saving arrays...', flush=True)
-    np.savez(out/'matrices.npz',**results)
     plot_groups = [('all',frame), *frame.groupby('generator')]
     matrix_count = sum(a.ndim > 1 for a in results.values()) + 2
     plot_progress = Progress('Figures and matrix statistics', len(plot_groups)*matrix_count, 'matrices')
@@ -158,9 +176,11 @@ def main():
         for key,a in results.items():
             if a.ndim==1: continue
             variants = [(key,a)]
-            if key=='gram': variants += [('gram_absolute',np.abs(a)),('gram_squared',a*a)]
+            if key=='gram': variants += [('gram_absolute',a),('gram_squared',a)]
             for name,arr in variants:
-                arr=arr[ids]
+                arr=arr if group=='all' else arr[ids]
+                if name=='gram_absolute': arr=np.abs(arr)
+                elif name=='gram_squared': arr=arr*arr
                 r,f=arr[~y],arr[y]
                 rm,fm=r.mean(0),f.mean(0)
                 av=auc(y,arr)
@@ -178,6 +198,16 @@ def main():
                 plotted += 1
                 plot_progress.update(plotted)
         pd.DataFrame(table,columns=['metric','row','column','real_mean','fake_mean','auroc','cohen_d']).to_csv(folder/'matrix_statistics.csv',index=False)
+        for metric in ('effective_rank','participation_ratio','stable_rank','energy_effective_rank'):
+            fig,ax=plt.subplots(figsize=(7,4))
+            values=results['unit_delta/'+metric][ids]
+            ax.hist(values[~y],bins=30,density=True,alpha=.55,label='real')
+            ax.hist(values[y],bins=30,density=True,alpha=.55,label='fake')
+            ax.set_title(metric)
+            ax.legend()
+            fig.tight_layout()
+            fig.savefig(folder/(metric+'_distribution.png'),dpi=140)
+            plt.close(fig)
     # Shuffle each group with cyclic shifts of one random permutation: distinct
     # source images in each row, exact preservation of every layer marginal.
     rng=np.random.default_rng(args.seed)
@@ -187,8 +217,21 @@ def main():
     shuffled = 0
     for (generator,label),sub in shuffle_groups:
         ids=sub.index.to_numpy()
-        if len(ids)<23 or not args.shuffle: continue
-        group=updates[ids]
+        group=np.empty((len(ids),23,1024),dtype=np.float32)
+        group_positions=np.full(len(manifest),-1,dtype=np.int64)
+        group_positions[selected[ids]]=np.arange(len(ids))
+        loaded=np.zeros(len(ids),dtype=bool)
+        for path, shard_indices in feature_shards:
+            local=group_positions[shard_indices]
+            mask=local>=0
+            if not mask.any():
+                continue
+            with np.load(path) as z:
+                c=torch.from_numpy(z['cls'][mask])
+            group[local[mask]]=normalize(c.diff(dim=1)).numpy()
+            loaded[local[mask]]=True
+        if not loaded.all():
+            raise ValueError(f'Missing shuffle features for {generator}/{label}')
         group_progress = Progress(f'Shuffle {generator}/{label}', args.shuffle, 'repeats')
         for repeat in range(args.shuffle):
             perm=rng.permutation(len(ids))
@@ -209,8 +252,51 @@ def main():
             shuffled += 1
             group_progress.update(repeat+1)
             shuffle_progress.update(shuffled)
+        # Persist accumulated shuffle results at group boundaries.
+        pd.DataFrame(records,columns=['generator','label','repeat','metric','position','mean']).to_csv(out/'shuffle_summary.partial.csv',index=False)
         print('Shuffle complete',generator,label,flush=True)
-    pd.DataFrame(records,columns=['generator','label','repeat','metric','position','mean']).to_csv(out/'shuffle_summary.csv',index=False)
+    shuffled_frame = pd.DataFrame(records,columns=['generator','label','repeat','metric','position','mean'])
+    shuffled_frame.to_csv(out/'shuffle_summary.csv',index=False)
+    (out/'shuffle_summary.partial.csv').unlink(missing_ok=True)
+    if not shuffled_frame.empty:
+        original=[]
+        for (generator,label),sub in frame.groupby(['generator','label']):
+            ids=sub.index.to_numpy()
+            for metric in shuffled_frame.metric.unique():
+                if metric.startswith('lag_'):
+                    key='lag/'+metric[4:]
+                elif metric=='cumulative' or 'rank' in metric or metric=='participation_ratio' or metric in ('r80','r90','r95','r99'):
+                    key='unit_delta/'+metric
+                else:
+                    key='direction/'+metric
+                for i,value in enumerate(np.atleast_1d(results[key][ids].mean(0))):
+                    original.append((generator,label,metric,i+1,float(value)))
+        original=pd.DataFrame(original,columns=['generator','label','metric','position','original_mean'])
+        keys=['generator','label','metric','position']
+        compare=shuffled_frame.groupby(keys)['mean'].agg(shuffle_mean='mean',shuffle_std='std').reset_index().merge(original,on=keys)
+        compare.to_csv(out/'shuffle_comparison.csv',index=False)
+        differences=compare.pivot(index=['generator','metric','position'],columns='label',values=['original_mean','shuffle_mean'])
+        delta=pd.DataFrame({'original_fake_minus_real':differences['original_mean']['fake']-differences['original_mean']['real'],
+                            'shuffle_fake_minus_real':differences['shuffle_mean']['fake']-differences['shuffle_mean']['real']})
+        delta.to_csv(out/'shuffle_differences.csv')
+        for metric in ('effective_rank','participation_ratio','squared_mean','squared_far'):
+            sub=delta.xs(metric,level='metric').reset_index()
+            fig,ax=plt.subplots(figsize=(10,4))
+            x=np.arange(len(sub))
+            ax.bar(x-.2,sub.original_fake_minus_real,.4,label='original')
+            ax.bar(x+.2,sub.shuffle_fake_minus_real,.4,label='shuffle')
+            ax.set_xticks(x,sub.generator,rotation=35,ha='right')
+            ax.axhline(0,color='black',linewidth=.8)
+            ax.legend()
+            fig.tight_layout()
+            fig.savefig(figures/('shuffle_'+metric+'.png'),dpi=140)
+            plt.close(fig)
+    # Remove obsolete, reproducible intermediates from earlier versions only.
+    for filename in ('updates.npy','matrices.npz','matrices.partial'):
+        (out/filename).unlink(missing_ok=True)
+    temporary=completion.with_suffix('.tmp')
+    temporary.write_text(json.dumps(run_config,indent=2))
+    temporary.replace(completion)
     print('Analysis complete:',out,flush=True)
 
 

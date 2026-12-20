@@ -23,8 +23,10 @@ else
 fi
 
 echo "Using Python: $python_bin"
-"$python_bin" -c 'import sys, torch; print(sys.executable); print("CUDA:", torch.cuda.is_available())'
+"$python_bin" -c 'import sys, torch; print(sys.executable); print("CUDA:", torch.cuda.is_available()); assert torch.cuda.is_available(), "CUDA unavailable"; print(torch.cuda.get_device_name(0))'
 "$python_bin" extract.py --output outputs/smoke --samples 8 --batch-size 8
 "$python_bin" analysis.py --output outputs/smoke --bootstrap 0 --shuffle 0
+"$python_bin" analysis.py --output outputs/smoke --split validation --bootstrap 0 --shuffle 0
 "$python_bin" extract.py --output outputs/phase1 --batch-size 8
 "$python_bin" analysis.py --output outputs/phase1 --split exploration
+"$python_bin" analysis.py --output outputs/phase1 --split validation

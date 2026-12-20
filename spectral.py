@@ -21,7 +21,8 @@ def spectral(x):
     s = e.sqrt()
     p = e/e.sum(-1,keepdim=True)
     q = s/s.sum(-1,keepdim=True)
-    cumulative = p.cumsum(-1)
+    cumulative = p.cumsum(-1).clamp(0,1)
+    cumulative[:,-1] = 1
     def effective(a):
         return (-(a*a.clamp_min(1e-30).log()).sum(-1)).exp()
     stats = {'stable_rank': 1/p[:,0], 'effective_rank': effective(q),
