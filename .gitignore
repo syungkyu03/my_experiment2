@@ -8,4 +8,5 @@ results/
 *.safetensors
 README.md
 .env
-ref/outputs/
+ref/
+outputs/
