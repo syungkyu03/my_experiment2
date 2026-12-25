@@ -58,10 +58,13 @@ def signed_auc(real, fake):
 
 
 def pooled_sd(real, fake):
+    """Pool the two group variances separately for each feature column."""
     total = len(real) + len(fake) - 2
     if min(len(real), len(fake)) < 2:
         return np.nan
-    return np.sqrt(((len(real) - 1) * real.var(ddof=1) + (len(fake) - 1) * fake.var(ddof=1)) / total)
+    real_ss = (len(real) - 1) * real.var(axis=0, ddof=1)
+    fake_ss = (len(fake) - 1) * fake.var(axis=0, ddof=1)
+    return np.sqrt((real_ss + fake_ss) / total)
 
 
 def distances(real, fake):
