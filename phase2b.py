@@ -1,6 +1,5 @@
 """Paired GenImage perturbation experiment using Phase 1 CLS and Phase 2A statistics."""
 import argparse
-import io
 import json
 from pathlib import Path
 
@@ -11,38 +10,18 @@ from progress import Progress
 import numpy as np
 import pandas as pd
 import torch
-from PIL import Image, ImageOps, ImageFilter
+from PIL import Image
 from sklearn.metrics import roc_auc_score, roc_curve
 from torch.utils.data import Dataset, DataLoader
 import matplotlib.pyplot as plt
+from image_views import base_view, perturb_view
 
 CONDITIONS = ['original', *[f'jpeg{q}' for q in (100,95,85,70,50)],
               *[f'resize{n}' for n in (384,256,128,64)],
               'blur0.5','blur1','blur2','crop','padding',
               'resize256_jpeg95','resize256_jpeg85','resize128_jpeg85','crop_jpeg85','blur1_jpeg85']
-BILINEAR = Image.Resampling.BILINEAR
-
 def transform(im, condition):
-    im = ImageOps.exif_transpose(im).convert('RGB')
-    ops = condition.split('_')
-    if 'crop' in ops:
-        im = ImageOps.fit(im, (512,512), method=BILINEAR)
-    elif 'padding' in ops:
-        im = ImageOps.pad(im, (512,512), method=BILINEAR, color=(128,128,128))
-    else:
-        im = im.resize((512,512), BILINEAR)
-    for op in ops:
-        if op.startswith('resize'):
-            n = int(op[6:])
-            im = im.resize((n,n), BILINEAR).resize((512,512), BILINEAR)
-        elif op.startswith('blur'):
-            im = im.filter(ImageFilter.GaussianBlur(float(op[4:])))
-        elif op.startswith('jpeg'):
-            buf = io.BytesIO()
-            im.save(buf, format='JPEG', quality=int(op[4:]), subsampling=0)
-            buf.seek(0)
-            with Image.open(buf) as decoded:
-                im = decoded.convert('RGB')
+    im = perturb_view(base_view(im, condition), condition)
     return torch.from_numpy(np.array(im, dtype=np.float32)/255).permute(2,0,1)
 
 class Views(Dataset):
