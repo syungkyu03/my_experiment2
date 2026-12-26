@@ -21,4 +21,9 @@ if [[ ! -x "$python_bin" ]]; then
     printf 'Python unavailable at %s\n' "$python_bin" >&2
     exit 1
 fi
-exec "$python_bin" chameleon_eval.py "$@"
+entrypoint=chameleon_eval.py
+if [[ "${1:-}" == --size-match ]]; then
+    entrypoint=chameleon_size_match.py
+    shift
+fi
+exec "$python_bin" "$entrypoint" "$@"

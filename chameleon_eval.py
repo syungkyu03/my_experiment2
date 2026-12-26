@@ -78,14 +78,14 @@ def validate_features(frame, manifest):
         raise ValueError('Cached geometry or image order differs from the current manifest')
 
 
-def extract_features(args, manifest):
+def extract_features(args, manifest, load_pixels=open_base, progress_label='Chameleon CLS extraction'):
     from dotenv import load_dotenv
 
     cache = args.output / 'cache'
     cache.mkdir(exist_ok=True)
     chunks = []
     backbone = None
-    progress = Progress('Chameleon CLS extraction', len(manifest), 'images')
+    progress = Progress(progress_label, len(manifest), 'images')
     with ThreadPoolExecutor(max_workers=args.workers) as pool, torch.inference_mode():
         for start in range(0, len(manifest), CACHE_ROWS):
             part = manifest.iloc[start:start + CACHE_ROWS]
@@ -105,7 +105,7 @@ def extract_features(args, manifest):
                 batches = []
                 for offset in range(0, len(part), args.batch_size):
                     batch = part.iloc[offset:offset + args.batch_size]
-                    pixels = list(pool.map(open_base, (args.data / path for path in batch.path)))
+                    pixels = list(pool.map(load_pixels, (args.data / path for path in batch.path)))
                     geometry = measure_geometry(backbone, to_tensor(pixels, DEVICE))
                     frame = pd.DataFrame(geometry[:, :len(RAW)].cpu().numpy(), columns=RAW)
                     batches.append(frame.assign(path=batch.path.to_numpy()))
