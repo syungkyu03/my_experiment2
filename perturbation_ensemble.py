@@ -72,24 +72,29 @@ def comparison_table(table):
     return result
 
 
+def ensemble_reference(root, rows, features, coco):
+    reference, calibration = response_reference(rows, features, coco)
+    path = root / 'report' / 'response_calibration.json'
+    if path.is_file():
+        previous = json.loads(path.read_text(encoding='utf-8'))
+        if (int(reference.sum()) != previous['reference_n'] or any(
+                not np.allclose(calibration[name], previous['moments'][name], atol=1e-12, rtol=0)
+                for name in calibration)):
+            raise ValueError('GenImage calibration differs from the previous perturbation run')
+        calibration = previous['moments']
+    original = direct_scores(features['original'], coco)['Ensemble']
+    calibration['ensemble'] = standardization(original[reference])
+    return reference, calibration
+
+
 def run(root):
     config = json.loads((root / 'config.json').read_text(encoding='utf-8'))
     coco = config['coco_calibration']
-    previous_reference = root / 'report' / 'response_calibration.json'
     records = []
     for dataset in DATASETS:
         rows, features, _ = load_features(root, dataset)
         if dataset == 'genimage':
-            reference, calibration = response_reference(rows, features, coco)
-            if previous_reference.is_file():
-                previous = json.loads(previous_reference.read_text(encoding='utf-8'))
-                if (int(reference.sum()) != previous['reference_n'] or any(
-                        not np.allclose(calibration[name], previous['moments'][name], atol=1e-12, rtol=0)
-                        for name in calibration)):
-                    raise ValueError('GenImage calibration differs from the previous perturbation run')
-                calibration = previous['moments']
-            original = direct_scores(features['original'], coco)['Ensemble']
-            calibration['ensemble'] = standardization(original[reference])
+            reference, calibration = ensemble_reference(root, rows, features, coco)
             reference_n = int(reference.sum())
         records.extend(performance(rows, fusion_scores(features, coco, calibration), dataset))
 
