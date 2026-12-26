@@ -21,52 +21,75 @@ from progress import Progress
 
 
 MATCH_SEED = 17
-MATCH_WIDTH = 500
-JPEG_QUALITY = 75
-JPEG_SUBSAMPLING = 2  # 4:2:0
 
 
-def encode_jpeg(image):
-    stream = io.BytesIO()
-    image.save(stream, format='JPEG', quality=JPEG_QUALITY,
-               subsampling=JPEG_SUBSAMPLING, progressive=False)
-    stream.seek(0)
-    return stream
+def jpeg_options(image):
+    sampling = JpegImagePlugin.get_sampling(image)
+    if image.mode != 'L' and (image.mode != 'RGB' or sampling not in (0, 1, 2)):
+        raise ValueError(f'Unsupported JPEG mode or sampling: {image.mode}, {sampling}')
+    # Match the tables used by the image components, regardless of their IDs.
+    tables = [image.quantization[component[3]] for component in image.layer]
+    if image.mode == 'RGB' and tables[1] != tables[2]:
+        raise ValueError('Pillow cannot encode separate Cb and Cr quantization tables')
+    return dict(format='JPEG', subsampling=sampling, qtables=tables[:2],
+                progressive=bool(image.info.get('progressive') or image.info.get('progression')))
 
 
-def read_real_height(path, quantization):
+def read_real_layout(path):
     with Image.open(path) as image:
-        if (image.format != 'JPEG' or image.mode != 'RGB' or image.width != MATCH_WIDTH
-                or image.info.get('progressive') or image.getexif().get(274, 1) != 1
-                or JpegImagePlugin.get_sampling(image) != JPEG_SUBSAMPLING
-                or image.quantization != quantization):
-            raise ValueError(f'Real file does not match the 500px baseline JPEG Q75/4:2:0 protocol: {path}')
-        return image.height
+        orientation = image.getexif().get(274, 1)
+        size = image.size[::-1] if orientation in (5, 6, 7, 8) else image.size
+        if image.format == 'JPEG':
+            try:
+                options = jpeg_options(image)
+            except (ValueError, KeyError, IndexError) as error:
+                raise ValueError(f'Cannot match the JPEG encoding of {path}: {error}') from error
+            mode = image.mode
+        elif image.format == 'PNG':
+            options, mode = dict(format='PNG'), 'RGB'
+        else:
+            raise ValueError(f'Unsupported Real image format {image.format} in {path}')
+        profile = json.dumps(dict(mode=mode, **options), sort_keys=True)
+    return size, profile
 
 
 def build_matches(data, manifest, workers):
     real_paths = manifest.loc[manifest.label.eq('real'), 'path'].to_numpy()
-    with encode_jpeg(Image.new('RGB', (8, 8))) as stream, Image.open(stream) as reference:
-        read_height = partial(read_real_height, quantization=reference.quantization)
     progress = Progress('Real size/JPEG audit', len(real_paths), 'images')
-    real_heights = []
+    sizes, profiles = [], []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for height in pool.map(read_height, (data / path for path in real_paths)):
-            real_heights.append(height)
-            progress.update(len(real_heights))
+        for size, profile in pool.map(read_real_layout, (data / path for path in real_paths)):
+            sizes.append(size)
+            profiles.append(profile)
+            progress.update(len(sizes))
     fake = manifest.loc[manifest.label.eq('fake')].reset_index(drop=True)
     # Draw uniformly over photos, so common real resolutions are sampled more often.
     chosen = np.random.default_rng(MATCH_SEED).integers(len(real_paths), size=len(fake))
-    return fake.assign(reference_real=real_paths[chosen], target_width=MATCH_WIDTH,
-                       target_height=np.asarray(real_heights, dtype=np.int64)[chosen])
+    widths, heights = np.asarray(sizes, dtype=np.int64)[chosen].T
+    unique_profiles = {profile: index for index, profile in enumerate(dict.fromkeys(profiles))}
+    profile_ids = np.asarray([unique_profiles[profiles[index]] for index in chosen], dtype=np.int64)
+    matching = fake.assign(reference_real=real_paths[chosen], target_width=widths,
+                           target_height=heights, profile_id=profile_ids)
+    encoders = [json.loads(profile) for profile in unique_profiles]
+    print(f'[Matching] {len(encoders):,} Real encoding profiles', flush=True)
+    return matching, encoders
 
 
-def open_matched(path, heights):
+def open_matched(path, targets, encoders):
+    width, height, profile_id = targets[path]
+    options = encoders[profile_id].copy()
+    mode = options.pop('mode')
     with Image.open(path) as image:
-        rgb = ImageOps.exif_transpose(image).convert('RGB')
-        matched = ImageOps.fit(rgb, (MATCH_WIDTH, heights[path]), Image.Resampling.BICUBIC)
-    with encode_jpeg(matched) as stream, Image.open(stream) as decoded:
-        return np.array(base_view(decoded))
+        source = ImageOps.exif_transpose(image).convert(mode)
+        matched = ImageOps.fit(source, (width, height), Image.Resampling.BICUBIC)
+    # Copy the table lists because Pillow may mutate the options it receives.
+    if options['format'] == 'JPEG':
+        options['qtables'] = [table.copy() for table in options['qtables']]
+    with io.BytesIO() as stream:
+        matched.save(stream, **options)
+        stream.seek(0)
+        with Image.open(stream) as decoded:
+            return np.array(base_view(decoded))
 
 
 def load_original(folder, manifest):
@@ -114,11 +137,10 @@ def main():
     manifest = build_manifest(args.data)
     original, original_auc, calibration = load_original(args.original, manifest)
     print(f'[Original] Late Local AUROC {original_auc:.8f}', flush=True)
-    matching = build_matches(args.data, manifest, args.workers)
+    matching, encoders = build_matches(args.data, manifest, args.workers)
 
     config = dict(**required, data=str(args.data), cache_rows=CACHE_ROWS, match_seed=MATCH_SEED,
-                  width=MATCH_WIDTH, crop='center_bicubic', jpeg_quality=JPEG_QUALITY,
-                  jpeg_subsampling='4:2:0', pillow=pillow_version)
+                  crop='center_bicubic', encoding_profiles=encoders, pillow=pillow_version)
     args.output.mkdir(parents=True, exist_ok=True)
     config_path = args.output / 'extraction_config.json'
     match_path = args.output / 'matching.csv'
@@ -130,8 +152,9 @@ def main():
         write_csv(matching, match_path)
         write_json(config, config_path)
 
-    heights = {args.data / path: height for path, height in zip(matching.path, matching.target_height)}
-    features = extract_features(args, matching, partial(open_matched, heights=heights),
+    targets = {args.data / row.path: (row.target_width, row.target_height, row.profile_id)
+               for row in matching.itertuples()}
+    features = extract_features(args, matching, partial(open_matched, targets=targets, encoders=encoders),
                                 'Size/JPEG-matched Fake CLS extraction')
     matched_fake = score_features(features, calibration).set_index('path').Late_Local
     original = original.rename(columns={'Late_Local': 'original_late_local'})
