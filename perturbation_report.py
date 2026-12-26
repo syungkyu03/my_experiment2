@@ -32,6 +32,14 @@ def direct_scores(features, coco):
     return dict(zip(DIRECT, (-rank, -local, -late, -(rank_z + local_z) / 2)))
 
 
+def ensemble_ll_score(features, coco):
+    rank = features[:, 0].astype(np.float64)
+    late = features[:, 19:23].astype(np.float64).mean(axis=1)
+    rank_z = (rank - coco['mean']['angular_rank']) / coco['sample_std']['angular_rank']
+    late_z = (late - coco['mean']['late_adj']) / coco['sample_std']['late_adj']
+    return -(rank_z + late_z) / 2
+
+
 def response(original, changed):
     return np.abs(changed[:, 19:23].astype(np.float64) - original[:, 19:23]).mean(axis=1)
 
@@ -179,6 +187,25 @@ def response_reference(rows, features, coco):
     return reference, calibration
 
 
+def summarize_one_forward(root):
+    coco = json.loads((root / 'config.json').read_text(encoding='utf-8'))['coco_calibration']
+    records = []
+    for dataset in DATASETS:
+        rows, features, _ = load_features(root, dataset)
+        scores = {}
+        for view, values in features.items():
+            scores[view] = direct_scores(values, coco)
+            scores[view]['Ensemble(LL)'] = ensemble_ll_score(values, coco)
+        records.extend(performance(rows, scores, dataset))
+    table = pd.DataFrame(records)
+    path = root / 'report' / 'one_forward_scores.csv'
+    path.parent.mkdir(exist_ok=True)
+    write_csv(table, path)
+    pooled = table[table.generator.eq('pooled') & ((table.dataset != 'genimage') | table.scope.eq('validation'))]
+    print(pooled.pivot(index=['dataset', 'view'], columns='method', values='auroc').round(5).to_string(), flush=True)
+    print(f'[Complete] {path}', flush=True)
+
+
 def summarize(root):
     out = root / 'report'
     out.mkdir(exist_ok=True)
@@ -214,4 +241,6 @@ def summarize(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
-    summarize(parser.parse_args().output)
+    parser.add_argument('--one-forward', action='store_true', help='Write only the five one-forward score results')
+    args = parser.parse_args()
+    (summarize_one_forward if args.one_forward else summarize)(args.output)
