@@ -155,6 +155,30 @@ def write_storage(root):
           f'analysis download {values["analysis_download_bytes"] / 2**20:.2f} MiB', flush=True)
 
 
+def load_features(root, dataset):
+    rows = pd.read_csv(root / 'manifests' / f'{dataset}.csv.gz', keep_default_na=False)
+    features, sources = {}, []
+    for view in VIEWS:
+        state = np.load(root / 'state' / dataset / f'{view}.npy', mmap_mode='r')
+        values = np.load(root / 'features' / dataset / f'{view}.npy', mmap_mode='r')
+        if (state.shape != (len(rows),) or np.any((state < 1) | (state >= len(SOURCES)))
+                or values.shape != (len(rows), METRICS_DIMS) or not np.isfinite(values[:, :23]).all()):
+            raise ValueError(f'Incomplete or invalid features for {dataset}/{view}')
+        features[view] = values
+        sources.extend(dict(dataset=dataset, view=view, source=SOURCES[i], n=int((state == i).sum()))
+                       for i in range(1, len(SOURCES)))
+    return rows, features, sources
+
+
+def response_reference(rows, features, coco):
+    reference = (rows.split.eq('exploration') & rows.label.eq('real')).to_numpy()
+    original = features['original']
+    calibration = {'late': standardization(direct_scores(original, coco)['Late Local'][reference])}
+    calibration.update({view: standardization(response(original, features[view])[reference])
+                        for view in VIEWS[1:]})
+    return reference, calibration
+
+
 def summarize(root):
     out = root / 'report'
     out.mkdir(exist_ok=True)
@@ -163,23 +187,10 @@ def summarize(root):
     records, depths, sources = [], [], []
     calibration = None
     for dataset in DATASETS:
-        rows = pd.read_csv(root / 'manifests' / f'{dataset}.csv.gz', keep_default_na=False)
-        features = {}
-        for view in VIEWS:
-            state = np.load(root / 'state' / dataset / f'{view}.npy', mmap_mode='r')
-            features[view] = np.load(root / 'features' / dataset / f'{view}.npy', mmap_mode='r')
-            if (state.shape != (len(rows),) or np.any((state < 1) | (state >= len(SOURCES)))
-                    or features[view].shape != (len(rows), METRICS_DIMS)
-                    or not np.isfinite(features[view][:, :23]).all()):
-                raise ValueError(f'Incomplete or invalid features for {dataset}/{view}')
-            sources.extend(dict(dataset=dataset, view=view, source=SOURCES[i], n=int((state == i).sum()))
-                           for i in range(1, len(SOURCES)))
+        rows, features, reuse = load_features(root, dataset)
+        sources.extend(reuse)
         if dataset == 'genimage':
-            reference = (rows.split.eq('exploration') & rows.label.eq('real')).to_numpy()
-            original = features['original']
-            calibration = {'late': standardization(direct_scores(original, coco)['Late Local'][reference])}
-            calibration.update({view: standardization(response(original, features[view])[reference])
-                                for view in VIEWS[1:]})
+            reference, calibration = response_reference(rows, features, coco)
             write_json(dict(reference_n=int(reference.sum()), moments=calibration), out / 'response_calibration.json')
         scores = score_table(features, coco, calibration)
         records.extend(performance(rows, scores, dataset))
